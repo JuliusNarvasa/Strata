@@ -6,6 +6,8 @@
 #endif
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
+#include "strata/core/session.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -189,6 +191,15 @@ namespace {
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// --kv-ssd: a captured graph may spin on a CPU worker; keep entering the driver (WDDM submits batched work only
+// then) instead of one blocking sync.  Without --kv-ssd this is exactly cudaStreamSynchronize.
+cudaError_t ssd_safe_sync(cudaStream_t s) {
+    if (!strata::core::qsa_kv_ssd_enabled()) return cudaStreamSynchronize(s);
+    cudaError_t e;
+    while ((e = cudaStreamQuery(s)) == cudaErrorNotReady) std::this_thread::yield();
+    return e;
+}
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
@@ -793,6 +804,8 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // an autonomous peer window (STRATA_PEER_AUTONOMOUS): the second card's wait kernels spin on the doorbell word h_seq_, which the
     // graph's doorbell kernels increment (UINT32_MAX + 1 would wrap to 0): a value far past every ring that survives the increments
     if (peer_autonomous_ && h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0x40000000u;
+    if (ss_ != nullptr) session_ssd_abort(*ss_);
+    for (auto* sl : slots_) if (sl != nullptr) session_ssd_abort(*sl);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     const OnDevice on_device(device_);
@@ -3185,7 +3198,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             // Never split one slot across two concurrent resolve groups; if ntok*max_pages_per_q
                             // exceeds this slot's resident capacity (or n_slots < 1024), fall back to the default loop.
                             const int64_t min_slots = std::max<int64_t>((int64_t) ntok * max_pages_per_q, 1024);
-                            if (rg.ng >= strata::kernels::kKvResolveMaxGroups ||
+                            if (sx.ssd_tier != nullptr || rg.ng >= strata::kernels::kKvResolveMaxGroups ||
                                 sx.n_slots < min_slots || !sx.map.page_table || !sx.map.ctl) {
                                 stream_opt_ok = false;
                                 break;
@@ -6114,7 +6127,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
 #endif
     trace_ev("SYNC", -1, -1, 0);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = ssd_safe_sync(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
@@ -6526,8 +6539,10 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     return true;
 }
 
-namespace { bool g_commit_async = false; }
-void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
+namespace { bool g_commit_async_req = false; }
+// --kv-ssd: commits stay synchronous, the tier flush reads what the commit wrote to the host write-ring
+#define g_commit_async (g_commit_async_req && !strata::core::qsa_kv_ssd_enabled())
+void Verifier::set_commit_async(bool on) { g_commit_async_req = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
 
 bool Verifier::run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
                         int32_t* out, std::string& err) {
@@ -6891,6 +6906,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
             last_tokens_, n_keep, la.think_start_id, la.think_end_id, loop_cd_in_thinking_);
     }
 #endif
+    if (!session_ssd_flush(*ss_, last_pos0_ + n_keep)) { err = "verify: KV SSD tier commit flush failed"; return false; }
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit(n_keep, err);
 }
@@ -7427,6 +7443,14 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
                 sx.ple_prev[1] = tokens[u];
             }
         }
+    for (int t = 0; t < S;) {
+        const int first = t;
+        while (t < S && rows[t] == rows[first]) ++t;
+        if (!session_ssd_flush(*slots_[(size_t) rows[first]], pos[first] + keep[rows[first]])) {
+            err = "verify batch: KV SSD tier commit flush failed";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -7867,7 +7891,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             strata_store_fence();
             *flag = 1;
         }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        const cudaError_t se = ssd_safe_sync(cs_);
         if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
         cudaStreamSynchronize(copy_);
         if (prof_on_) collect_profile();
@@ -8050,6 +8074,20 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
                 sx.ple_prev[1] = last_tokens_[u];
             }
         }
+    if (strata::core::qsa_kv_ssd_enabled()) {   // --kv-ssd: the tier reads the commit from the host write-ring, so it must have landed
+        if (need_sync) {
+            const cudaError_t se = ssd_safe_sync(cs_);
+            if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        }
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+            if (!session_ssd_flush(*slots_[(size_t) last_rows_[first]], last_pos_b_[first] + keep[last_rows_[first]])) {
+                err = "verify batch: KV SSD tier commit flush failed";
+                return false;
+            }
+        }
+    }
     batch_commit_pending_ = true;
     batch_commit_need_sync_ = need_sync;
     return next_ == nullptr || next_->commit_slot_prefixes_async(keep, err);
@@ -8887,6 +8925,7 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if (!session_ssd_flush(*ss_, last_pos0_ + n_keep)) { err = "verify: KV SSD tier commit flush failed"; return false; }
     ms_commit += ms_since(t0);
     return true;
 }
