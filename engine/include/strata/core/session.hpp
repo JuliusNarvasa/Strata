@@ -145,6 +145,11 @@ uint64_t session_slot_gdn_elastic_mapped_bytes();
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+/// --kv-ssd: flush every allocated QSA state's write-ring up to `committed_cells` (decode commits: cache_in_ram,
+/// lazy; prompt chunks: force). True when no state has a tier.
+bool session_ssd_flush(const SessionState& s, int64_t committed_cells, bool force = false);
+/// --kv-ssd: release every GPU spin of this session's tiers (error paths).
+void session_ssd_abort(const SessionState& s);
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///

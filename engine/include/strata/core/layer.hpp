@@ -50,6 +50,7 @@
 #include <cstdint>
 #include <string>
 
+namespace strata::kernels { class KvSsdTier; }
 namespace strata::core {
 
 /// Select pinned CUDA BF16/F32 projections for SSM gates, routing and the sparse indexer.
@@ -282,7 +283,10 @@ struct QsaState {
     /// Pinned as well as fixed, because a pageable source would make `cudaMemcpyAsync` a synchronous staged
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount + 1,) pinned; final element is attention status
-    int32_t* host_pos = nullptr;     ///< (n_head,) pinned
+    int32_t* host_pos = nullptr;
+    /// --kv-ssd: 3-tier backing (VRAM -> shared pinned RAM L2 -> NVMe) of a streamed INT8 layer (kv_mode == 1).
+    /// `host` is then only a write-ring of `host.ring_blocks` blocks, not the whole context.
+    strata::kernels::KvSsdTier* ssd_tier = nullptr;     ///< (n_head,) pinned
 };
 
 /// Plan v0.3 P7: the RoPE cos/sin table (max_cells x n_rot/2 x 2 floats, 64 MiB at 262K) is identical in every
@@ -297,6 +301,17 @@ bool qsa_kv_rot_configured();
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
 void qsa_set_kv_resident(int64_t cells);
+/// --kv-ssd / --kv-ssd-dir / --kv-ram-mib: set before any qsa_state_init.
+void qsa_set_kv_ssd(bool enabled, const std::string& dir, int64_t ram_mib, int64_t ring_blocks);
+bool qsa_kv_ssd_enabled();
+/// Suspend/restore the SSD flag (the MTP drafter's own state must never get a tier). Returns the previous value.
+bool qsa_kv_ssd_suspend(bool suspend);
+/// Flush committed whole blocks [tier committed .. committed_cells/4) out of the write-ring.
+bool qsa_ssd_flush_committed(const QsaState& st, int64_t committed_cells, bool cache_in_ram = true, bool force = false);
+/// Stage blocks [0, n_blocks) from RAM L2 / SSD / write-ring into a prefill staging pool (host-blocking).
+bool qsa_ssd_stage_from_tier(const QsaState& st, const strata::kernels::KvHostPools& stage, int64_t n_blocks, void* stream);
+/// Rewind the tier to `cells` (a re-read from an earlier position). No-op when not rewinding.
+bool qsa_ssd_rewind(const QsaState& st, int64_t cells);
 /// THE ELASTIC K/V (--kv-grow; vmm.hpp).  A mode-0 state's K/V pools get addresses for every cell of the context but
 /// physical memory only for the first `init_cells`; `qsa_kv_elastic_grow` maps more as the context grows (from
 /// chunks the expert cache gives up) and `qsa_kv_elastic_shrink` hands them back.  The addresses never move, so the
