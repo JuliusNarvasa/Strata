@@ -81,6 +81,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include "strata/kernels/cvec.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
@@ -1997,6 +1998,58 @@ strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, co
     p.k_q4 = h.k_q4; p.v_q4 = h.v_q4;
     p.page_table = table;
     return p;
+}
+
+// --kv-ssd: the chunk's complete blocks leave the write-ring (to NVMe) before a later chunk can wrap it, then the RAM
+// L2 is warmed with the blocks the chunk's last <= 512 queries selected (Basalt PR 1820).
+bool ssd_chunk_done(const core::QsaState& st, int64_t p0, int64_t T, const int32_t* sel_ids, int64_t cap,
+                    const int32_t* steps_host, int64_t page_size, cudaStream_t cs, std::string& err) {
+    if (st.ssd_tier == nullptr) return true;
+    if (cudaStreamSynchronize(cs) != cudaSuccess ||
+        !core::qsa_ssd_flush_committed(st, p0 + T, /*cache_in_ram=*/false, /*force=*/true)) {
+        err = "prefill: KV SSD tier flush failed";
+        return false;
+    }
+    if (sel_ids == nullptr || steps_host == nullptr || T <= 0) return true;
+    const int64_t tail_q = std::min<int64_t>(T, 512), q0 = T - tail_q;
+    std::vector<int32_t> h_ids((size_t) (tail_q * cap));
+    if (cudaMemcpyAsync(h_ids.data(), sel_ids + q0 * cap, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) !=
+            cudaSuccess || cudaStreamSynchronize(cs) != cudaSuccess)
+        return true;   // warm-up is only a hint
+    std::vector<int32_t> warm;
+    warm.reserve(4096);
+    for (int64_t q = 0; q < tail_q; ++q) {
+        const int32_t w = steps_host[(size_t) ((q0 + q) * strata::kernels::kStepCount + strata::kernels::kStepWidth)];
+        const int32_t* qi = h_ids.data() + (size_t) (q * cap);
+        int32_t prev_b = -1;
+        for (int32_t i = 0; i < w; ++i) {
+            const int32_t b = qi[i] / (int32_t) page_size;
+            if (b != prev_b) { warm.push_back(b); prev_b = b; }
+        }
+    }
+    std::sort(warm.begin(), warm.end());
+    warm.erase(std::unique(warm.begin(), warm.end()), warm.end());
+    (void) st.ssd_tier->warm_blocks_host(warm.data(), warm.size());
+    return true;
+}
+
+// The chunk's blocks must fit the write-ring: pre-flush what is committed, then refuse an oversized chunk cleanly.
+bool ssd_ring_room(const core::QsaState& st, int64_t p0, int64_t T, int64_t page_size, cudaStream_t cs, std::string& err) {
+    if (st.ssd_tier == nullptr || st.host.ring_blocks <= 0) return true;
+    const int64_t first_blk = p0 / page_size, end_blk = (p0 + T + page_size - 1) / page_size;
+    if (end_blk - st.ssd_tier->committed_blocks() > st.host.ring_blocks) {
+        if (cudaStreamSynchronize(cs) != cudaSuccess ||
+            !core::qsa_ssd_flush_committed(st, p0, /*cache_in_ram=*/false, /*force=*/true)) {
+            err = "prefill: KV SSD tier pre-flush failed";
+            return false;
+        }
+    }
+    if (end_blk - first_blk > st.host.ring_blocks) {
+        err = "prefill: chunk exceeds KV SSD write-ring capacity (" + std::to_string((long long) (end_blk - first_blk)) +
+              " > " + std::to_string((long long) st.host.ring_blocks) + " blocks)";
+        return false;
+    }
+    return true;
 }
 }  // namespace
 
@@ -5285,6 +5338,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!core::is_qsa_layer(g, l)) continue;
                 const core::QsaState& state = ss.qsa_states[ordinal];
                 if (state.kv_mode != 1) { ++ordinal; continue; }
+                if (state.ssd_tier != nullptr) break;   // --kv-ssd: staging is host-blocking via the tier; no prefetch (break, not continue)
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
                 if (cudaEventRecord(m.kv_released, cs) != cudaSuccess ||
@@ -6387,7 +6441,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const bool staged = st.kv_mode == 1;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
-                        if (kv_pending == qsa_index) {
+                        if (st.ssd_tier != nullptr) {
+                            if (!core::qsa_ssd_rewind(st, p0)) { err = "prefill: KV SSD tier rewind failed"; return false; }
+                            if (!core::qsa_ssd_stage_from_tier(st, m.stage, (p0 + s.page_size - 1) / s.page_size, m.cs)) {
+                                err = "prefill: KV SSD tier stage failed";
+                                return false;
+                            }
+                        } else if (kv_pending == qsa_index) {
                             if (cudaStreamWaitEvent(cs, m.kv_ready, 0) != cudaSuccess) {
                                 err = "prefill: waiting for KV prefetch";
                                 return false;
@@ -6399,6 +6459,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         pt.mark(kPfQsa, cs);
                         pf_step("reading the prompt (batched, step sync): the K/V staged from RAM at layer", l);
                     }
+                    if (!ssd_ring_room(st, p0, T, s.page_size, m.cs, err)) return false;
                     // #579 #613 (HIP, opt-in A/B, STRATA_KV_HOST_DMA=1): the append writes the staging pool and the
                     // resident slots only, and one DMA copies the chunk's blocks from the staging pool to the host copy
                     // - no kernel writes host memory over PCIe.  The bytes every reader sees are the same (the staged
@@ -6482,6 +6543,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // reads them (query side, selection, attention, output projection, the MoE half) has a
                     // consumer left, so the layer ends here.
                     if (kva_state_only) {
+                        if (!ssd_chunk_done(st, p0, T, nullptr, 0, nullptr, s.page_size, m.cs, err)) return false;
                         ++qsa_index;
                         if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                         // no expert is consumed here: release the stream entries so the issuer cannot stall
@@ -6755,6 +6817,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
 #endif
+                    if (!ssd_chunk_done(st, p0, T, m.sel_ids, m.cap, m.steps_host.data(), s.page_size, m.cs, err)) return false;
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
@@ -11522,11 +11585,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool staged = st.kv_mode == 1;
                         if (staged) {
                             pt.mark(kPfKvStage, cs);
-                            strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                                                core::qsa_kv_format(st),
-                                                                (p0 + s.page_size - 1) / s.page_size, s, cs);
+                            if (st.ssd_tier != nullptr) {
+                                if (!core::qsa_ssd_rewind(st, p0)) { err = "prefill: KV SSD tier rewind failed"; return false; }
+                                if (!core::qsa_ssd_stage_from_tier(st, m.stage, (p0 + s.page_size - 1) / s.page_size, cs)) {
+                                    err = "prefill: KV SSD tier stage failed";
+                                    return false;
+                                }
+                            } else
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st),
+                                                                    (p0 + s.page_size - 1) / s.page_size, s, cs);
                             pt.mark(kPfQsa, cs);
                         }
+                        if (!ssd_ring_room(st, p0, T, s.page_size, cs, err)) return false;
 #if defined(STRATA_USE_HIP)
                         static const bool kv_host_dma = [] { const char* e = std::getenv("STRATA_KV_HOST_DMA"); return e && e[0] == '1'; }();
 #else
@@ -11629,6 +11699,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
+                        if (!ssd_chunk_done(st, p0, T, m.sel_ids, m.cap, m.steps_host.data(), s.page_size, cs, err)) return false;
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========
