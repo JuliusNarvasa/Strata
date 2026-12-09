@@ -1478,7 +1478,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const int64_t shared_total_slots = std::max<int64_t>(
             1024, (int64_t) ((uint64_t) g_kv_ram_mib * 1024ULL * 1024ULL / strata::kernels::kKvSsdCodeBytes));
         const int64_t ram_slots = std::min<int64_t>(pages, std::max<int64_t>(1024, shared_total_slots / n_qsa));
-        const int64_t max_miss = std::min<int64_t>(p.slots, 2048);
+        // A resolve may stage at most this many SSD misses at once; capping it at the tier's share of the
+        // shared RAM L2 keeps every tier's in-flight burst inside the pool (no forced eviction of a
+        // concurrently-scanning tier's slots, which would hand the GPU another block's bytes).
+        const int64_t max_miss = std::min<int64_t>(std::min<int64_t>(p.slots, 2048), ram_slots);
         auto* tier = new strata::kernels::KvSsdTier();
         std::string ssd_err;
         if (!tier->init(g_kv_ssd_dir, pages, ram_slots, max_miss, &ssd_err, /*use_shared_ram=*/true, shared_total_slots)) {

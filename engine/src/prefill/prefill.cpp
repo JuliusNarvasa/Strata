@@ -2029,7 +2029,8 @@ bool ssd_chunk_done(const core::QsaState& st, int64_t p0, int64_t T, const int32
     }
     std::sort(warm.begin(), warm.end());
     warm.erase(std::unique(warm.begin(), warm.end()), warm.end());
-    (void) st.ssd_tier->warm_blocks_host(warm.data(), warm.size());
+    static const bool no_warm = [] { const char* e = std::getenv("STRATA_KVSSD_NOWARM"); return e != nullptr && e[0] == '1'; }();
+    if (!no_warm) (void) st.ssd_tier->warm_blocks_host(warm.data(), warm.size());
     return true;
 }
 
