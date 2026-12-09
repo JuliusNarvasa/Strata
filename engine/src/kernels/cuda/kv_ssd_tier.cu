@@ -445,8 +445,37 @@ public:
         slot_dirty_[(size_t) rsl] = 0;
     }
 
+    int32_t alloc_slot_and_copy(KvSsdTier* owner, int32_t new_block, const uint8_t* src_codes, bool dirty) {
+        // alloc + fill + publish must be ONE critical section: an eviction between alloc and memcpy would
+        // hand the slot to another block mid-copy, and a dirty-evict would write the half-copied bytes to SSD
+        // (permanent block corruption under L2 pressure).
+        std::lock_guard<std::mutex> lk(mu_);
+        const int32_t rsl = alloc_slot_and_evict_locked(owner, new_block, dirty);
+        std::memcpy(h_codes_ + (size_t) rsl * kKvSsdCodeBytes, src_codes, kKvSsdCodeBytes);
+        std::atomic_thread_fence(std::memory_order_release);
+        return rsl;
+    }
+
+    /// Copies `src_codes` into the slot that (owner, block) currently owns - only if it still owns it.
+    bool copy_into_owned_slot(KvSsdTier* owner, int32_t block, const uint8_t* src_codes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int64_t i = 0; i < n_slots_; ++i) {
+            if (slot_owner_[(size_t) i] == owner && slot_block_[(size_t) i] == block) {
+                std::memcpy(h_codes_ + (size_t) i * kKvSsdCodeBytes, src_codes, kKvSsdCodeBytes);
+                std::atomic_thread_fence(std::memory_order_release);
+                return true;
+            }
+        }
+        return false;
+    }
+
     int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block, bool dirty) {
         std::lock_guard<std::mutex> lk(mu_);
+        return alloc_slot_and_evict_locked(owner, new_block, dirty);
+    }
+
+private:
+    int32_t alloc_slot_and_evict_locked(KvSsdTier* owner, int32_t new_block, bool dirty) {
         const int64_t n = n_slots_;
         int64_t guard_laps = 0;   // liveness: after 3 full CLOCK laps, evict even a scanning tier's slot
         for (;;) {
@@ -866,6 +895,52 @@ void KvSsdTier::on_shared_evict(int32_t old_block, int32_t rsl, bool dirty) {
     }
 }
 
+/// Re-fills the cached copy of block `b` in its existing slot `rsl` from the write-ring - only while the
+/// slot is still owned by (this, b); false means it was evicted in between (caller inserts atomically).
+bool KvSsdTier::copy_cached_slot(int32_t b, int32_t rsl, const uint8_t* packed, int64_t wr) {
+    if (use_shared_ram_) {
+        (void) wr;
+        return KvSsdSharedRamPool::get().copy_into_owned_slot(this, b, packed);
+    }
+    if (ram_slot_block_[(size_t) rsl] != b) return false;
+    std::memcpy(h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes, packed, kKvSsdCodeBytes);
+    std::atomic_thread_fence(std::memory_order_release);
+    return true;
+}
+
+int32_t KvSsdTier::alloc_ram_slot_and_copy(int32_t new_block, const uint8_t* src_codes, bool dirty) {
+    if (use_shared_ram_) {
+        return KvSsdSharedRamPool::get().alloc_slot_and_copy(this, new_block, src_codes, dirty);
+    }
+    // Non-shared path (not used by the engine: qsa_state_init always passes use_shared_ram=true): alloc + copy
+    // back to back from this thread, then publish.
+    const int64_t n = dev_.n_ram_slots;
+    int64_t guard_laps = 0;
+    for (;;) {
+        const int64_t idx = ram_clock_hand_;
+        ram_clock_hand_ = (ram_clock_hand_ + 1) % n;
+        ++guard_laps;
+        if (ram_slot_block_[(size_t) idx] < 0 || (ram_slot_ref_[(size_t) idx] == 0 && (guard_laps > 3 * n || !scanning()))) {
+            const int32_t old = ram_slot_block_[(size_t) idx];
+            if (old >= 0) {
+                if (ram_slot_dirty_[(size_t) idx] != 0) {
+                    if (!store_.write_blocks((uint64_t) old, h_ram_codes_ + (size_t) idx * kKvSsdCodeBytes, 1)) {
+                        io_errors_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                h_ram_table_[old] = -1;
+            }
+            std::memcpy(h_ram_codes_ + (size_t) idx * kKvSsdCodeBytes, src_codes, kKvSsdCodeBytes);
+            std::atomic_thread_fence(std::memory_order_release);
+            ram_slot_block_[(size_t) idx] = new_block;
+            ram_slot_ref_[(size_t) idx] = 1;
+            ram_slot_dirty_[(size_t) idx] = dirty ? 1 : 0;
+            return (int32_t) idx;
+        }
+        if (ram_slot_ref_[(size_t) idx] != 0) ram_slot_ref_[(size_t) idx] = 0;
+    }
+}
+
 int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block, bool dirty) {
     if (use_shared_ram_) {
         return KvSsdSharedRamPool::get().alloc_slot_and_evict(this, new_block, dirty);
@@ -1053,19 +1128,23 @@ bool KvSsdTier::flush_committed(int64_t new_committed_blocks, bool cache_in_ram,
     const int64_t rb = dev_.write_ring.ring_blocks;
 
     // Optimization B (Lazy Spill-Over): when cache_in_ram=true (decode path), insert blocks directly into
-    // RAM L2 marked dirty=1 — 0 bytes written to SSD unless/until evicted from RAM L2!
+    // RAM L2 marked dirty=1 - 0 bytes written to SSD unless/until evicted from RAM L2!
     if (cache_in_ram) {
         for (int64_t b = old_c; b < target; ++b) {
             const int64_t wr = b % rb;
             std::memcpy(h_ram_k_scale_ + b * 32, h_ring_k_scale_ + wr * 32, kKvSsdScaleBytes);
             std::memcpy(h_ram_v_scale_ + b * 32, h_ring_v_scale_ + wr * 32, kKvSsdScaleBytes);
-            int32_t rsl = h_ram_table_[b];
-            if (rsl < 0) rsl = alloc_ram_slot_and_evict((int32_t) b, /*dirty=*/true);
-            uint8_t* dst = h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes;
-            std::memcpy(dst, h_ring_k_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
-            std::memcpy(dst + kKvSsdHalfBytes, h_ring_v_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+            // Atomic alloc+fill (packed K|V in one scratch) so no interleaved eviction can hand the slot
+            // to another block mid-copy or persist half-filled bytes to SSD.
+            uint8_t packed[kKvSsdCodeBytes];
+            std::memcpy(packed, h_ring_k_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+            std::memcpy(packed + kKvSsdHalfBytes, h_ring_v_q_ + wr * kKvSsdHalfBytes, kKvSsdHalfBytes);
+            const int32_t rsl = h_ram_table_[b];
+            if (rsl < 0 || !copy_cached_slot((int32_t) b, rsl, packed, wr)) {
+                // not cached (or its slot was evicted between the table read and the copy): insert atomically
+                h_ram_table_[b] = alloc_ram_slot_and_copy((int32_t) b, packed, /*dirty=*/true);
+            }
             std::atomic_thread_fence(std::memory_order_release);
-            h_ram_table_[b] = rsl;
         }
         std::atomic_thread_fence(std::memory_order_release);
         h_ring_->committed_blocks = (int32_t) target;
@@ -1279,10 +1358,9 @@ bool KvSsdTier::poll_promote() {
         const int32_t b = h_req_blocks_[i];
         if (b < 0 || b >= dev_.n_blocks) continue;
         if (h_ram_table_[b] >= 0) continue;
-        const int32_t rsl = alloc_ram_slot_and_evict(b);
-        std::memcpy(h_ram_codes_ + (size_t) rsl * kKvSsdCodeBytes,
-                    h_staging_codes_ + (size_t) i * kKvSsdCodeBytes,
-                    kKvSsdCodeBytes);
+        // Atomic alloc+fill: another thread's CLOCK must not evict this slot between its allocation and
+        // its payload landing (a dirty-evict in that gap would persist garbage to SSD for block b).
+        const int32_t rsl = alloc_ram_slot_and_copy(b, h_staging_codes_ + (size_t) i * kKvSsdCodeBytes);
         std::atomic_thread_fence(std::memory_order_release);
         h_ram_table_[b] = rsl;
     }

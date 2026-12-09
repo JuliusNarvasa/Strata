@@ -174,6 +174,11 @@ public:
 
 private:
     int32_t alloc_ram_slot_and_evict(int32_t new_block, bool dirty = false);
+    /// Atomic alloc + fill: the slot cannot be evicted between allocation and its 4 KiB payload landing
+    /// (an interleaved dirty-evict would write the half-filled slot to SSD and corrupt the block).
+    int32_t alloc_ram_slot_and_copy(int32_t new_block, const uint8_t* src_codes, bool dirty = false);
+    /// Re-fill an already-cached block's slot from the ring; false = the slot was evicted in between.
+    bool copy_cached_slot(int32_t block, int32_t rsl, const uint8_t* packed_codes, int64_t wr);
 
     bool ready_ = false;
     strata::platform::KvSsdStore store_;
