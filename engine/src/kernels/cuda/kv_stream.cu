@@ -812,11 +812,16 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
 void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
                         const QsaShapes& s, void* stream) {
     if (b1 <= b0) return;
-    const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
-    for (int a = 0; a < r.n; ++a)
-        if (strata::core::copy_split_async((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a],
-                                           (size_t) ((b1 - b0) * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
-            check("unstage");
+    const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy (or --kv-ssd write-ring), dst: the staging pool
+    for (int64_t b = b0; b < b1;) {
+        const int64_t wr = host.ring_blocks > 0 ? b % host.ring_blocks : b;
+        const int64_t run = host.ring_blocks > 0 ? std::min<int64_t>(b1 - b, host.ring_blocks - wr) : b1 - b;
+        for (int a = 0; a < r.n; ++a)
+            if (strata::core::copy_split_async((void*) (r.src[a] + wr * r.len[a]), r.dst[a] + b * r.len[a],
+                                               (size_t) (run * r.len[a]), (cudaStream_t) stream) != cudaSuccess)
+                check("unstage");
+        b += run;
+    }
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {

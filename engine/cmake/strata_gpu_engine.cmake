@@ -86,6 +86,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/ple.cu
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
+src/kernels/cuda/kv_ssd_tier.cu
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
@@ -107,7 +108,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/r9700_suffix_sam.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
-                          src/platform/direct_file.cpp)
+                          src/platform/direct_file.cpp
+                          src/platform/kv_ssd_store.cpp)
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
   endif()
@@ -1330,6 +1332,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_stream_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
+
+  # --kv-ssd: 3-tier (VRAM -> RAM L2 -> NVMe) resolver + write-ring vs the plain streamed path (GPU, synthetic, no model).
+  add_executable(kv_ssd_tier_parity src/kernels/kv_ssd_tier_parity.cpp)
+  target_include_directories(kv_ssd_tier_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(kv_ssd_tier_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_ssd_tier_parity COMMAND kv_ssd_tier_parity)
+  set_tests_properties(kv_ssd_tier_parity PROPERTIES SKIP_RETURN_CODE 77)
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).

@@ -1061,6 +1061,9 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    bool kv_ssd = false;               ///< --kv-ssd: 3-tier KV (VRAM -> shared pinned RAM L2 -> NVMe), INT8 only
+    std::string kv_ssd_dir;            ///< --kv-ssd-dir DIR (empty: the OS temp dir)
+    int64_t kv_ram_mib = 2048;         ///< --kv-ram-mib N: shared RAM L2 across all QSA layers, MiB
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1508,6 +1511,11 @@ void usage() {
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
                  "                       allocated at start\n"
+                 "  --kv-ssd             3-tier NVMe backing for streamed INT8 QSA K/V (VRAM -> shared pinned RAM L2 -> SSD);\n"
+                 "                       needs --kv int8; implies --kv-resident 20480 when unset; caps prompt chunks at\n"
+                 "                       16384 (one slot) / 4096 (--batch 2+)\n"
+                 "  --kv-ram-mib N       shared RAM L2 for --kv-ssd in MiB across QSA layers (default 2048, min 64)\n"
+                 "  --kv-ssd-dir DIR     directory for the temporary --kv-ssd files (default: the OS temp dir)\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
                  "  --check-logits       copy and check all logits in the stream-token path\n"
                  "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
@@ -4388,6 +4396,9 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-ssd") o.kv_ssd = true;
+        else if (a == "--kv-ssd-dir") o.kv_ssd_dir = next("--kv-ssd-dir");
+        else if (a == "--kv-ram-mib") o.kv_ram_mib = std::max<int64_t>(64, std::atoll(next("--kv-ram-mib")));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -5810,7 +5821,26 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
         return 2;
     }
+    int64_t kv_ssd_ring_blocks = 1024;
+    if (o.kv_ssd) {
+        if (o.kv != "int8") {
+            std::fprintf(stderr, "strata generate: --kv-ssd needs --kv int8 (the SSD tier stores INT8 blocks only)\n");
+            return 2;
+        }
+        if (o.kv_resident <= 0) o.kv_resident = std::max<int64_t>(strata::core::qsa_kv_resident_min(), 20480);
+        // one sequence: a 4,096-block (16,384-token) write-ring per streamed layer; --batch slots: 1,024 blocks
+        // (4,096 tokens). +32 blocks: a p0 not on a block boundary + up to 16 lazily-flushed decode blocks.
+        const bool single_slot = !o.serve || o.batch < 2;
+        const int64_t max_chunk_blocks = single_slot ? 4096 : 1024;
+        kv_ssd_ring_blocks = max_chunk_blocks + 32;
+        const int64_t max_chunk = max_chunk_blocks * 4;
+        if (o.prefill_auto_max > max_chunk) o.prefill_auto_max = max_chunk;
+        if (o.prefill_chunk > max_chunk) o.prefill_chunk = max_chunk;
+        // the auto-chunk scans (auto_ceiling's 8192 floor, the 8192 entries of the chunk lists) obey prefill_auto_cap
+        o.prefill_auto_cap = o.prefill_auto_cap > 0 ? std::min<int64_t>(o.prefill_auto_cap, max_chunk) : max_chunk;
+    }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    strata::core::qsa_set_kv_ssd(o.kv_ssd, o.kv_ssd_dir, o.kv_ram_mib, kv_ssd_ring_blocks);
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -32062,6 +32092,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: session_loop: %s\n", err.c_str());
                 return 1;
             }
+        }
+        if (!strata::core::session_ssd_flush(ss, pos + 1)) {
+            std::fprintf(stderr, "strata generate: KV SSD tier flush failed\n");
+            return 1;
         }
         if (final_r != nullptr) {
             cudaMemcpy(final_r_host.data(), ss.R, final_r_host.size() * sizeof(float), cudaMemcpyDeviceToHost);

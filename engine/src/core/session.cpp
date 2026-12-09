@@ -2,6 +2,7 @@
 #include "strata/core/session.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/vmm.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
 
@@ -1263,6 +1264,24 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
 void token_graph_free(TokenGraph& tg) {
     if (tg.exec) cudaGraphExecDestroy(tg.exec);
     tg = TokenGraph{};
+}
+
+bool session_ssd_flush(const SessionState& s, int64_t committed_cells, bool force) {
+    if (s.qsa_states == nullptr) return true;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (q.ssd_tier != nullptr && !qsa_ssd_flush_committed(q, committed_cells, /*cache_in_ram=*/!force, force))
+            return false;
+    }
+    return true;
+}
+
+void session_ssd_abort(const SessionState& s) {
+    if (s.qsa_states == nullptr) return;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const QsaState& q = s.qsa_states[s.qsa_ord0 + j];
+        if (q.ssd_tier != nullptr) q.ssd_tier->abort_waits();
+    }
 }
 
 }  // namespace strata::core
