@@ -1,5 +1,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_ssd_tier.hpp"
+#include "strata/platform/direct_file.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
@@ -104,6 +106,10 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
+    if (st.ssd_tier != nullptr && (st.kv_mode != 1 || !st.kv_int8 || !st.ssd_tier->is_ready())) {
+        error = "conversation snapshot: invalid KV SSD tier state";
+        return false;
+    }
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && !st.shared_kv && st.n_slots < st.n_pages) ||
@@ -277,6 +283,20 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
 }
+
+bool write_buf(ConversationBuffer& buf, size_t off, const void* src, size_t len) {
+    if (len == 0) return true;
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    return buf.visit(off, len, [&](uint8_t* p, size_t n, size_t at) { std::memcpy(p, s + (at - off), n); return true; });
+}
+bool read_buf(const ConversationBuffer& buf, size_t off, void* dst, size_t len) {
+    if (len == 0) return true;
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    return buf.visit(off, len, [&](const uint8_t* p, size_t n, size_t at) { std::memcpy(d + (at - off), p, n); return true; });
+}
+struct AlignedFree { void* p; ~AlignedFree() { if (p) strata::platform::DirectFile::free_aligned(p); } };
+constexpr int64_t kSsdChunk = 256;
+namespace kk = strata::kernels;
 
 // STRATA_PARK_HOST_MEMCPY=1 (opt-in, default OFF): for kv_mode != 0 (streamed/draft-ring K/V whose parts 0..3 live
 // in pinned host memory st.host.*), use resize_for_overwrite() and multi-threaded host std::memcpy instead of
@@ -464,6 +484,38 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
+    if (st.ssd_tier != nullptr) {
+        image.dev_tag = 0;   // (STRATA_PARK_VRAM_MIB: the tier's parts are never in a VRAM slot, so a restore must not look there)
+        const int64_t whole_blocks = whole_cells / l.page_size, total_blocks = l.cells / l.page_size;
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t keep = l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+            if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+            dst[i]->resize_for_overwrite(sizes[i]);
+            if (reused_bytes) *reused_bytes += keep;
+        }
+        std::vector<uint8_t> tk((size_t) kSsdChunk * kk::kKvSsdHalfBytes), tv(tk.size());
+        std::vector<uint16_t> tks((size_t) kSsdChunk * 32), tvs(tks.size());
+        for (int64_t b0 = whole_blocks; b0 < total_blocks; b0 += kSsdChunk) {
+            const int64_t nb = std::min<int64_t>(kSsdChunk, total_blocks - b0);
+            if (!st.ssd_tier->read_blocks_split_host(b0, nb, tk.data(), tv.data(), tks.data(), tvs.data())) {
+                error = "conversation snapshot: KV SSD tier read failed"; return false;
+            }
+            const size_t hb = (size_t) b0 * kk::kKvSsdHalfBytes, hn = (size_t) nb * kk::kKvSsdHalfBytes;
+            const size_t sb = (size_t) b0 * kk::kKvSsdScaleBytes, sn = (size_t) nb * kk::kKvSsdScaleBytes;
+            if (!write_buf(image.k, hb, tk.data(), hn) || !write_buf(image.v, hb, tv.data(), hn) ||
+                !write_buf(image.k_scale, sb, tks.data(), sn) || !write_buf(image.v_scale, sb, tvs.data(), sn)) {
+                error = "conversation snapshot: KV SSD buffer write failed"; return false;
+            }
+        }
+        const size_t keep_p = index ? size_t(unchanged_tokens / kk::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0;
+        if (keep_p > image.pooled.size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        image.pooled.resize_for_overwrite(sizes[4]);
+        if (!image.pooled.visit(keep_p, sizes[4] - keep_p, [&](uint8_t* p, size_t n, size_t at) {
+                return transfer(p, src[4] ? static_cast<const uint8_t*>(src[4]) + at : nullptr, n, error);
+            })) return false;
+        if (reused_bytes) *reused_bytes += keep_p;
+        return true;
+    }
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
     std::vector<HostCopySpan> host_spans;
     for (size_t i = 0; i < dst.size(); ++i) {
@@ -646,6 +698,49 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     copied = true;
     return true;
 }
+
+// KV SSD tier: the image's K/V up to `upto` into a reset tier - complete blocks in bulk to NVMe (committed), the
+// partial last one into the write-ring - and the pooled keys to the device (Basalt PR 1820's restore branch)
+bool ssd_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
+                 std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    st.ssd_tier->reset();
+    const int64_t total_blocks = l.cells / l.page_size, complete_blocks = upto / l.page_size;
+    uint8_t* packed = static_cast<uint8_t*>(strata::platform::DirectFile::alloc_aligned((size_t) kSsdChunk * kk::kKvSsdCodeBytes));
+    if (!packed) { error = "conversation snapshot: failed to allocate aligned SSD restore buffer"; return false; }
+    AlignedFree free_packed{packed};
+    std::vector<uint8_t> tk((size_t) kSsdChunk * kk::kKvSsdHalfBytes), tv(tk.size());
+    std::vector<uint16_t> tks((size_t) kSsdChunk * 32), tvs(tks.size());
+    auto read_blocks = [&](int64_t b0, int64_t nb) {
+        const size_t hb = (size_t) b0 * kk::kKvSsdHalfBytes, hn = (size_t) nb * kk::kKvSsdHalfBytes;
+        const size_t sb = (size_t) b0 * kk::kKvSsdScaleBytes, sn = (size_t) nb * kk::kKvSsdScaleBytes;
+        return read_buf(image.k, hb, tk.data(), hn) && read_buf(image.v, hb, tv.data(), hn) &&
+               read_buf(image.k_scale, sb, tks.data(), sn) && read_buf(image.v_scale, sb, tvs.data(), sn);
+    };
+    for (int64_t b0 = 0; b0 < complete_blocks; b0 += kSsdChunk) {
+        const int64_t nb = std::min<int64_t>(kSsdChunk, complete_blocks - b0);
+        if (!read_blocks(b0, nb)) { error = "conversation snapshot: KV SSD buffer read failed"; return false; }
+        for (int64_t i = 0; i < nb; ++i) {
+            uint8_t* p = packed + (size_t) i * kk::kKvSsdCodeBytes;
+            std::memcpy(p, tk.data() + (size_t) i * kk::kKvSsdHalfBytes, kk::kKvSsdHalfBytes);
+            std::memcpy(p + kk::kKvSsdHalfBytes, tv.data() + (size_t) i * kk::kKvSsdHalfBytes, kk::kKvSsdHalfBytes);
+        }
+        if (!st.ssd_tier->put_blocks_bulk_host(b0, nb, packed, tks.data(), tvs.data())) {
+            error = "conversation snapshot: KV SSD tier bulk write failed"; return false;
+        }
+    }
+    if (complete_blocks < total_blocks &&
+        (!read_blocks(complete_blocks, 1) ||
+         !st.ssd_tier->write_ring_put_block_host(complete_blocks, tk.data(), tv.data(), tks.data(), tvs.data()))) {
+        error = "conversation snapshot: KV SSD trailing block restore failed"; return false;
+    }
+    if (l.pooled > image.pooled.size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
+    if (!image.pooled.visit(0, l.pooled, [&](const uint8_t* p, size_t n, size_t at) {
+            return transfer(static_cast<uint8_t*>((void*) st.idx_pooled) + at, p, n, error);
+        })) return false;
+    return refresh_residency(st, g, upto, error);
+}
 } // namespace
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
@@ -686,6 +781,47 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
+    if (from.ssd_tier != nullptr || to.ssd_tier != nullptr) {
+        if (from.ssd_tier == nullptr || to.ssd_tier == nullptr) {
+            error = "conversation snapshot: cannot copy between --kv-ssd and non-SSD states directly"; return false;
+        }
+        to.ssd_tier->reset();
+        const int64_t total_blocks = lf.cells / lf.page_size, complete_blocks = upto / lf.page_size;
+        uint8_t* packed = static_cast<uint8_t*>(strata::platform::DirectFile::alloc_aligned((size_t) kSsdChunk * kk::kKvSsdCodeBytes));
+        if (!packed) { error = "conversation snapshot: failed to allocate aligned SSD copy buffer"; return false; }
+        AlignedFree free_packed{packed};
+        std::vector<uint8_t> tk((size_t) kSsdChunk * kk::kKvSsdHalfBytes), tv(tk.size());
+        std::vector<uint16_t> tks((size_t) kSsdChunk * 32), tvs(tks.size());
+        for (int64_t b0 = 0; b0 < complete_blocks; b0 += kSsdChunk) {
+            const int64_t nb = std::min<int64_t>(kSsdChunk, complete_blocks - b0);
+            if (!from.ssd_tier->read_blocks_split_host(b0, nb, tk.data(), tv.data(), tks.data(), tvs.data())) {
+                error = "conversation snapshot: KV SSD tier copy read failed"; return false;
+            }
+            for (int64_t i = 0; i < nb; ++i) {
+                uint8_t* p = packed + (size_t) i * kk::kKvSsdCodeBytes;
+                std::memcpy(p, tk.data() + (size_t) i * kk::kKvSsdHalfBytes, kk::kKvSsdHalfBytes);
+                std::memcpy(p + kk::kKvSsdHalfBytes, tv.data() + (size_t) i * kk::kKvSsdHalfBytes, kk::kKvSsdHalfBytes);
+            }
+            if (!to.ssd_tier->put_blocks_bulk_host(b0, nb, packed, tks.data(), tvs.data())) {
+                error = "conversation snapshot: KV SSD tier copy write failed"; return false;
+            }
+        }
+        if (complete_blocks < total_blocks &&
+            (!from.ssd_tier->read_blocks_split_host(complete_blocks, 1, tk.data(), tv.data(), tks.data(), tvs.data()) ||
+             !to.ssd_tier->write_ring_put_block_host(complete_blocks, tk.data(), tv.data(), tks.data(), tvs.data()))) {
+            error = "conversation snapshot: KV SSD trailing block copy failed"; return false;
+        }
+        if (sizes[4]) {
+            if (!src[4] || !dst[4]) { error = "conversation snapshot: missing state buffer"; return false; }
+            const cudaError_t e = conversation_detail::copy_nonblocking(dst[4], src[4], sizes[4], queued);
+            if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+            if (queued) {
+                const cudaError_t q = conversation_detail::order_after_queued();
+                if (q != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(q); return false; }
+            }
+        }
+        return refresh_residency(to, g, upto, error);
+    }
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -715,6 +851,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    if (st.ssd_tier != nullptr) return ssd_restore(image, st, g, upto, index, error);
     if (st.shared_kv) {
         conversation_park_join();
         if (st.shared_kv_layer_idx == 0) {
@@ -777,6 +914,7 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (st.ssd_tier != nullptr) return ssd_restore(image, st, g, upto, index, error);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < src.size(); ++i)
@@ -939,7 +1077,7 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
         ConversationKv& image = incoming.kv[j];
         Layout a{}, b{};
-        if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
+        if (st.ssd_tier != nullptr || (index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
             image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
             !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
             !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||
@@ -1093,6 +1231,34 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
+    if (st.ssd_tier != nullptr) {
+        const strata::kernels::KvSsdTier* tier = st.ssd_tier;
+        void* pooled = src[4];
+        s.read = [tier, pooled, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+            if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+            if (n == 0) return true;
+            if (part == 4) return transfer(dst, pooled ? static_cast<const uint8_t*>(pooled) + offset : nullptr, n, *why);
+            const size_t per = part < 2 ? kk::kKvSsdHalfBytes : kk::kKvSsdScaleBytes;
+            const int64_t b_first = (int64_t) (offset / per), b_end = (int64_t) ((offset + n + per - 1) / per);
+            std::vector<uint8_t> tk((size_t) kSsdChunk * kk::kKvSsdHalfBytes), tv(tk.size());
+            std::vector<uint16_t> tks((size_t) kSsdChunk * 32), tvs(tks.size());
+            uint8_t* outp = static_cast<uint8_t*>(dst);
+            for (int64_t b0 = b_first; b0 < b_end; b0 += kSsdChunk) {
+                const int64_t nb = std::min<int64_t>(kSsdChunk, b_end - b0);
+                if (!tier->read_blocks_split_host(b0, nb, tk.data(), tv.data(), tks.data(), tvs.data())) {
+                    *why = "KV SSD tier read failed"; return false;
+                }
+                const uint8_t* arr = part == 0 ? tk.data() : part == 1 ? tv.data()
+                                   : part == 2 ? (const uint8_t*) tks.data() : (const uint8_t*) tvs.data();
+                const size_t lo = std::max(offset, (size_t) b0 * per), hi = std::min(offset + n, (size_t) (b0 + nb) * per);
+                std::memcpy(outp + (lo - offset), arr + (lo - (size_t) b0 * per), hi - lo);
+            }
+            return true;
+        };
+        s.error = [why] { return *why; };
+        out = std::move(s);
+        return true;
+    }
     s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
@@ -1123,6 +1289,33 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
+    if (st.ssd_tier != nullptr) {
+        Layout l{};
+        if (!layout(st, g, upto, index, l, error)) return false;
+        const int64_t total_blocks = l.cells / l.page_size;
+        std::vector<uint8_t> tk((size_t) kSsdChunk * kk::kKvSsdHalfBytes), tv(tk.size()), expect(tk.size());
+        std::vector<uint16_t> tks((size_t) kSsdChunk * 32), tvs(tks.size());
+        for (size_t part = 0; part < 4; ++part) {
+            const size_t per = part < 2 ? kk::kKvSsdHalfBytes : kk::kKvSsdScaleBytes;
+            for (int64_t b0 = 0; b0 < total_blocks; b0 += kSsdChunk) {
+                const int64_t nb = std::min<int64_t>(kSsdChunk, total_blocks - b0);
+                if (!st.ssd_tier->read_blocks_split_host(b0, nb, tk.data(), tv.data(), tks.data(), tvs.data())) {
+                    error = "conversation snapshot: KV SSD tier verify read failed"; return false;
+                }
+                const uint8_t* actual = part == 0 ? tk.data() : part == 1 ? tv.data()
+                                      : part == 2 ? (const uint8_t*) tks.data() : (const uint8_t*) tvs.data();
+                const size_t off = (size_t) b0 * per, bytes = (size_t) nb * per;
+                if (!read_buf(*saved[part], off, expect.data(), bytes)) { error = "conversation snapshot: verify buffer read failed"; return false; }
+                if (std::memcmp(actual, expect.data(), bytes) != 0) { error = "conversation snapshot: restored K/V bytes differ"; return false; }
+                for (size_t i = 0; i < bytes; ++i) { hash ^= actual[i]; hash *= 1099511628211ull; }
+            }
+        }
+        if (!saved[4]->visit(0, saved[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                return compare(static_cast<const uint8_t*>(authoritative[4]) + at, p, n, true);
+            })) return false;
+        fingerprint = hash;
+        return true;
+    }
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);

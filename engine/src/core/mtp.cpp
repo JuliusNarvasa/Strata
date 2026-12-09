@@ -796,6 +796,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
+    const bool ssd_was = qsa_kv_ssd_suspend(true);    // the drafter keeps its own full ring copy, never an SSD tier
     uint64_t sb = 0;
     const bool vram_ring_slot = (shared != nullptr && kv_only_slot_ && window > 0 && window < max_cells);
     if (vram_ring_slot) {
@@ -809,6 +810,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
             qsa_set_kv_int8(kv_int8_was);
             qsa_set_kv_hybrid(kv_hybrid_was);
+            qsa_kv_ssd_suspend(false);
             err = "mtp: the ring K/V state does not fit";
             return false;
         }
@@ -817,6 +819,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             state_arena_ = nullptr;
             qsa_set_kv_int8(kv_int8_was);
             qsa_set_kv_hybrid(kv_hybrid_was);
+            qsa_kv_ssd_suspend(false);
             err = "mtp: ring state init failed";
             return false;
         }
@@ -828,19 +831,21 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         strata::kernels::kv_ring_table(st_.page_table, full_pages, st_.n_slots, nullptr);
     } else {
         sb = qsa_state_bytes(g, max_cells, false, ring);
-        if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
+        if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { qsa_kv_ssd_suspend(false); err = "mtp: the K/V state does not fit"; return false; }
         if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
-            if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
+            if (st_.kv_mode == 0) { qsa_kv_ssd_suspend(false); err = "mtp: state init failed"; return false; }
             std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
             cudaGetLastError();
             cudaFree(state_arena_);
             st_ = QsaState{};
             ring = -1;   // fully resident
             sb = qsa_state_bytes(g, max_cells, false, ring);
-            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { err = "mtp: the K/V state does not fit"; return false; }
-            if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { err = "mtp: state init failed"; return false; }
+            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) { qsa_kv_ssd_suspend(false); err = "mtp: the K/V state does not fit"; return false; }
+            if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) { qsa_kv_ssd_suspend(false); err = "mtp: state init failed"; return false; }
         }
     }
+    qsa_kv_ssd_suspend(false);
+    (void) ssd_was;
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
     qsa_state_zero(st_, g, nullptr);
