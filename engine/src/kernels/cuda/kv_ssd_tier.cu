@@ -106,6 +106,11 @@ __device__ void ssd_resolve_and_ring_body(const KvStreamMap& m, const KvSsdTierD
 
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) {
+        // Publish "this tier's RAM L2 is being scanned" BEFORE the first ram_table read: the shared pool's
+        // evictions (host flush / other tiers' workers) must not overwrite a slot this resolve records as a
+        // hit until its copy below has run. Cleared by the doorbell kernel, after the hit copies finished.
+        tier.ring->scanning = 1;
+        __threadfence_system();
         // Zero-PCIe fast path: only wait on promote_seq and fence across PCIe if the previous step actually
         // touched the SSD (dev_ctl[2] != 0). When hot in VRAM/RAM, this avoids 60-120 PCIe fences per window.
         if (tier.dev_ctl[2] != 0) {
@@ -232,23 +237,15 @@ __device__ void ssd_resolve_and_ring_body(const KvStreamMap& m, const KvSsdTierD
         c[1] += (unsigned long long) s_lookups;
         c[2] += 1ull;
 
+        // NO doorbell here: the RAM-hit copies below must finish while the CPU is still asleep, so no L2
+        // allocation (worker or host flush) can evict a slot this resolve is about to read. The doorbell
+        // kernel rings after them (and clears `scanning`).
         tier.dev_ctl[0] = s_ram_hits;
         tier.dev_ctl[1] = s_ssd_misses;
         tier.dev_ctl[3] = committed;
-        if (s_ram_hits > 0 || s_ssd_misses > 0) {
+        if (s_ram_hits > 0) {
             tier.ring->ram_hit_count = (uint32_t) s_ram_hits;
-            tier.ring->req_count = (uint32_t) s_ssd_misses;
             tier.ring->total_ram_hits += (uint64_t) s_ram_hits;
-        }
-        if (s_ssd_misses > 0) {
-            tier.dev_ctl[2] = 1;
-            tier.ring->total_ssd_misses += (uint64_t) s_ssd_misses;
-            tier.ring->total_ssd_calls += 1ull;
-            const uint32_t next_seq = tier.ring->gpu_seq + 1u;
-            tier.ring->gpu_seq = next_seq;
-            __threadfence_system();
-            tier.ring->req_seq = next_seq;
-            __threadfence_system();
         }
     }
 }
@@ -312,6 +309,26 @@ __device__ void ssd_copy_ram_and_scales_body(const KvStreamMap& m, const QsaAttn
 
 __global__ void ssd_copy_ram_and_scales_kernel(KvStreamMap m, QsaAttnPools slots, KvSsdTierDev tier) {
     ssd_copy_ram_and_scales_body(m, slots, tier, blockIdx.x, gridDim.x);
+}
+
+// 2b. Ring the CPU worker doorbell ONLY after the RAM-hit copies finished: from here on the GPU reads no
+//     RAM L2 slot for this request, so the worker's and the host flush's L2 allocations can evict freely.
+//     Also clears the tier's `scanning` flag (host-side eviction guard window).
+__global__ void ssd_ring_doorbell_kernel(KvSsdTierDev tier) {
+    const int n_ssd = tier.dev_ctl[1];
+    if (n_ssd > 0) {
+        tier.dev_ctl[2] = 1;
+        tier.ring->req_count = (uint32_t) n_ssd;
+        tier.ring->total_ssd_misses += (uint64_t) n_ssd;
+        tier.ring->total_ssd_calls += 1ull;
+        const uint32_t next_seq = tier.ring->gpu_seq + 1u;
+        tier.ring->gpu_seq = next_seq;
+        __threadfence_system();
+        tier.ring->req_seq = next_seq;
+        __threadfence_system();
+    }
+    __threadfence_system();
+    tier.ring->scanning = 0;
 }
 
 // 3. Wait for CPU IoRing worker only when dev_ctl[1] (ssd_misses) > 0 (VRAM L2 check, zero PCIe on hot path).
@@ -431,9 +448,11 @@ public:
     int32_t alloc_slot_and_evict(KvSsdTier* owner, int32_t new_block, bool dirty) {
         std::lock_guard<std::mutex> lk(mu_);
         const int64_t n = n_slots_;
+        int64_t guard_laps = 0;   // liveness: after 3 full CLOCK laps, evict even a scanning tier's slot
         for (;;) {
             const int64_t idx = hand_;
             hand_ = (hand_ + 1) % n;
+            if (++guard_laps > 3 * n) guard_laps = 3 * n + 1;   // saturate; never reset
             if (slot_owner_[(size_t) idx] == nullptr || slot_block_[(size_t) idx] < 0) {
                 slot_owner_[(size_t) idx] = owner;
                 slot_block_[(size_t) idx] = new_block;
@@ -445,6 +464,11 @@ public:
                 KvSsdTier* prev = slot_owner_[(size_t) idx];
                 const int32_t old = slot_block_[(size_t) idx];
                 const bool was_dirty = slot_dirty_[(size_t) idx] != 0;
+                // A tier mid-resolve (scanning, RAM-hit copies not done yet) may still read this slot on the
+                // GPU; evicting it now would hand the GPU another block's bytes. Skip unless starving.
+                if (guard_laps <= 3 * n && prev != nullptr && prev->scanning()) {
+                    continue;
+                }
                 if (prev != nullptr && old >= 0) prev->on_shared_evict(old, (int32_t) idx, was_dirty);
                 slot_owner_[(size_t) idx] = owner;
                 slot_block_[(size_t) idx] = new_block;
@@ -847,9 +871,11 @@ int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block, bool dirty) {
         return KvSsdSharedRamPool::get().alloc_slot_and_evict(this, new_block, dirty);
     }
     const int64_t n = dev_.n_ram_slots;
+    int64_t guard_laps = 0;   // liveness: after 3 full CLOCK laps, evict even while scanning (see shared pool)
     for (;;) {
         const int64_t idx = ram_clock_hand_;
         ram_clock_hand_ = (ram_clock_hand_ + 1) % n;
+        ++guard_laps;
         if (ram_slot_block_[(size_t) idx] < 0) {
             ram_slot_block_[(size_t) idx] = new_block;
             ram_slot_ref_[(size_t) idx] = 1;
@@ -859,6 +885,9 @@ int32_t KvSsdTier::alloc_ram_slot_and_evict(int32_t new_block, bool dirty) {
         if (ram_slot_ref_[(size_t) idx] == 0) {
             const int32_t old = ram_slot_block_[(size_t) idx];
             if (old >= 0) {
+                if (guard_laps <= 3 * n && scanning()) {
+                    continue;   // this tier's own resolve may still read the slot on the GPU
+                }
                 if (ram_slot_dirty_[(size_t) idx] != 0) {
                     if (!store_.write_blocks((uint64_t) old, h_ram_codes_ + (size_t) idx * kKvSsdCodeBytes, 1)) {
                         io_errors_.fetch_add(1, std::memory_order_relaxed);
@@ -965,6 +994,7 @@ void KvSsdTier::reset() {
     clear_ram_cache();
     if (d_scratch_) cudaMemset(d_scratch_, 0, 4 * sizeof(int32_t));
     h_ring_->committed_blocks = 0;
+    h_ring_->scanning = 0;   // (an aborted resolve must not pin this tier's slots forever)
     std::atomic_thread_fence(std::memory_order_release);
 }
 
@@ -1347,6 +1377,8 @@ void kv_ssd_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvSsd
     check_cuda("ssd_resolve_and_ring");
     ssd_copy_ram_and_scales_kernel<<<96, 128, 0, cs>>>(m, slots, tier);
     check_cuda("ssd_copy_ram_and_scales");
+    ssd_ring_doorbell_kernel<<<1, 1, 0, cs>>>(tier);
+    check_cuda("ssd_ring_doorbell");
     ssd_wait_kernel<<<1, 1, 0, cs>>>(tier);
     check_cuda("ssd_wait");
     ssd_copy_staging_kernel<<<96, 128, 0, cs>>>(slots, tier);

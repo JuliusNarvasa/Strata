@@ -40,6 +40,7 @@ struct alignas(64) KvSsdRing {
     volatile uint32_t ack_seq = 0;      ///< GPU -> CPU: set to req_seq once GPU finished reading staging_codes
     volatile uint32_t promote_seq = 0;  ///< CPU -> GPU: set to req_seq once staging_codes is promoted to RAM L2
     volatile uint32_t abort = 0;        ///< CPU -> GPU: non-zero aborts spin wait on error/shutdown
+    volatile uint32_t scanning = 0;     ///< GPU -> CPU: 1 while a resolve is between its scan and its RAM-hit copies (the host must not evict this tier's RAM L2 slots then)
     volatile int32_t committed_blocks = 0; ///< CPU -> GPU: blocks < committed_blocks are on SSD/RAM L2; >= are in write_ring
     uint32_t gpu_seq = 0;               ///< GPU-private monotonic counter (allows infinite graph replay)
     uint32_t ram_hit_count = 0;         ///< GPU-private: misses served from RAM L2 in this call
@@ -95,6 +96,9 @@ public:
     void shutdown();
 
     bool is_ready() const { return ready_; }
+    /// True while one of this tier's resolves is between its scan and its RAM-hit copies: the GPU may still
+    /// read any RAM L2 slot, so the shared pool must not evict this tier's slots (liveness falls back).
+    bool scanning() const { return h_ring_ != nullptr && h_ring_->scanning != 0; }
     const KvSsdTierDev& dev() const { return dev_; }
 
     /// Host-side write of a committed INT8 block (K codes 2048 B, V codes 2048 B, K scales 64 B, V scales 64 B).
